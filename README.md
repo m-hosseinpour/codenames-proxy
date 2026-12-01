@@ -35,7 +35,7 @@ Nothing else about the page is touched, and no asset is routed through this serv
 - **Node 18+** for the service.
 - An HTTP proxy that can reach both `codenames.game` and `server-discord.gke.codenames.game`. Both
   hosts were unreachable directly from the test machine, so the proxy is not optional here. It
-  defaults to `http://127.0.0.1:1080` and is configurable on both sides through the same variable,
+  defaults to `http://127.0.0.1:8317` and is configurable on both sides through the same variable,
   `UPSTREAM_PROXY_URL`: `--proxy` for the service installer, and Caddy's own environment for the
   site block (see the header of `caddy/site.caddyfile`). Keep the two in step.
 
@@ -46,8 +46,8 @@ Nothing else about the page is touched, and no asset is routed through this serv
 ```
 
 That writes `~/.config/systemd/user/codenames-proxy.service` for this checkout and enables it on
-the loopback port 8090. Add `--proxy http://127.0.0.1:1080` if your proxy differs, `--port` to move
-the local listener, `--after some.service` to order it behind whatever keeps your tunnel up, and
+the loopback port 8090. Add `--proxy http://127.0.0.1:8317` if your proxy differs, `--port` to move
+the local listener, `--after some.service` to order it behind whatever keeps your proxy up, and
 `--uninstall` to remove it again. The user manager must survive logout
 (`sudo loginctl enable-linger $USER`); the script warns when it does not.
 
@@ -88,8 +88,9 @@ them without prompting again.
 # no credentials, with basic_auth enabled
 curl -s -o /dev/null -w '%{http_code}\n' https://game.example.com/                       # 401
 
-curl -s -u user:pass -H 'Accept: text/html' https://game.example.com/ | grep -c server-discord   # 0
 curl -s -u user:pass -H 'Accept: text/html' https://game.example.com/ | grep -c 'window.WebSocket=W'  # 1
+# the blocked host survives only inside the shim, as the two strings it matches and replaces
+curl -s -u user:pass -H 'Accept: text/html' https://game.example.com/ | grep -c server-discord          # 2
 
 # the socket route answers like the real game server
 curl -s -u user:pass -o /dev/null -w '%{http_code}\n' \

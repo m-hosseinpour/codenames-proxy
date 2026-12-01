@@ -21,7 +21,7 @@
 // Configuration (environment):
 //   PUBLIC_BASE        required; the public URL this service is reachable on, e.g. https://game.example.com
 //   LISTEN_HOST:PORT   optional; default 127.0.0.1:8090, meant for a local reverse proxy only
-//   UPSTREAM_PROXY_URL optional; HTTP proxy used to reach the blocked site, default http://127.0.0.1:1080
+//   UPSTREAM_PROXY_URL optional; HTTP proxy used to reach the blocked site, default http://127.0.0.1:8317
 //   DISABLE_FLAG       optional; while this file exists every page answers 503
 
 const fs = require('node:fs');
@@ -44,7 +44,7 @@ const LISTEN = {
 	host: process.env.LISTEN_HOST || '127.0.0.1',
 	port: Number(process.env.LISTEN_PORT || 8090),
 };
-const UPSTREAM_PROXY = new URL(process.env.UPSTREAM_PROXY_URL || 'http://127.0.0.1:1080');
+const UPSTREAM_PROXY = new URL(process.env.UPSTREAM_PROXY_URL || 'http://127.0.0.1:8317');
 // Owner's kill switch: while this file exists every page request answers 503. Toggled by ./toggle.
 const DISABLE_FLAG = process.env.DISABLE_FLAG || path.join(os.homedir(), '.config', 'codenames-proxy', 'disabled');
 const TIMEOUT_MS = 20000;

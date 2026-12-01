@@ -7,14 +7,14 @@
 # Options:
 #   --public-base URL   required; public address the service is reached on
 #   --port N            listen port for the local reverse proxy (default 8090)
-#   --proxy URL         HTTP proxy used to reach the blocked site (default http://127.0.0.1:1080)
+#   --proxy URL         HTTP proxy used to reach the blocked site (default http://127.0.0.1:8317)
 #   --after UNIT        add a systemd After= dependency, e.g. the unit that keeps the proxy up
 #   --uninstall         stop and remove the unit
 set -euo pipefail
 
 PUBLIC_BASE=""
 PORT=8090
-PROXY=http://127.0.0.1:1080
+PROXY=http://127.0.0.1:8317
 AFTER=""
 UNINSTALL=0
 
