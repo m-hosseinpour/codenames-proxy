@@ -81,7 +81,9 @@ WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now codenames-proxy.service
+# `enable --now` would leave an already-running unit on its old environment.
+systemctl --user enable codenames-proxy.service
+systemctl --user restart codenames-proxy.service
 sleep 2
 systemctl --user is-active codenames-proxy.service >/dev/null || die "service failed to start: journalctl --user -u codenames-proxy"
 
