@@ -27,6 +27,15 @@ YOUR_DOMAIN {
 		}
 	}
 
+	# Images and fonts are served by codenames-proxy too: it fetches them from the origin in small
+	# ranges, because one long download on this network is routinely cut after ~80 KB. /_cdn is the
+	# rewritten cdn2.codenames.game host, /themes is the game's own card art, /_avatar proxies the
+	# blocked Discord avatar CDN.
+	@assets path /_cdn/* /themes/* /_avatar
+	handle @assets {
+		reverse_proxy 127.0.0.1:8090
+	}
+
 	# The page is served by codenames-proxy, which injects the websocket shim.
 	@document {
 		method GET

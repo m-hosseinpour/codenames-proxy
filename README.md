@@ -9,8 +9,8 @@ to `wss://server-discord.gke.codenames.game/...`, a host baked into the JS bundl
 also hands out as a `?serverURL=` query parameter. That connection bypasses your proxy, so *Enter
 Game* spins forever and no amount of response rewriting fixes it.
 
-This service fixes that one thing: it serves the HTML document with a small inline script at the top
-of `<head>` that wraps `window.WebSocket` and swaps that host for your domain.
+This service fixes that: it serves the HTML document with a small inline script at the top of
+`<head>` that wraps `window.WebSocket` and swaps that host for your domain.
 
 ```
 wss://server-discord.gke.codenames.game/0/socket.io/...  ->  wss://your.domain/0/socket.io/...
@@ -20,24 +20,35 @@ Caddy answers those `/<namespace>/socket.io/` paths with the real game server, t
 proxy. Because the constructor is patched, every caller is covered — including chunks that are lazily
 imported from the CDN after the page loads, which no response rewrite can reach.
 
-Nothing else about the page is touched, and no asset is routed through this service:
+A second problem shows up on the same network: one long download from the game or its CDN is
+routinely cut after roughly 80 KB, so large banners, the Halloween theme background and Discord
+avatars stay broken. The service therefore also fetches images and fonts in 32 KB ranges, stitches
+them together, and caches the result in memory:
 
 | Request | Handled by |
 | --- | --- |
 | HTML documents | `codenames-proxy`, then the origin |
+| `/_cdn/…` (rewritten `cdn2.codenames.game`) | `codenames-proxy` in ranges, then the CDN |
+| `/themes/…` (card art and theme backgrounds) | `codenames-proxy` in ranges, then the origin |
+| `/_avatar?url=…` (Discord CDN avatars) | `codenames-proxy`, through the site's image proxy |
 | `/<n>/socket.io/` websocket | Caddy, straight to the game server |
-| everything else (assets, RSC, POSTs) | Caddy, straight to the origin |
+| everything else (JS, CSS, RSC, POSTs) | Caddy, straight to the origin |
+
+JS and CSS chunks deliberately stay on the CDN: serving those from this origin stops the app from
+booting (see [What did not work](#what-did-not-work)).
 
 ## Requirements
 
 - A domain (or subdomain) whose DNS points at the machine running Caddy.
 - **Caddy 2.11+** — the site block uses `network_proxy`; the older `proxy` subdirective does not exist.
 - **Node 18+** for the service.
-- An HTTP proxy that can reach both `codenames.game` and `server-discord.gke.codenames.game`. Both
-  hosts were unreachable directly from the test machine, so the proxy is not optional here. It
-  defaults to `http://127.0.0.1:8317` and is configurable on both sides through the same variable,
-  `UPSTREAM_PROXY_URL`: `--proxy` for the service installer, and Caddy's own environment for the
-  site block (see the header of `caddy/site.caddyfile`). Keep the two in step.
+- An HTTP proxy that can reach `codenames.game`, `cdn2.codenames.game`,
+  `server-discord.gke.codenames.game` and `content-api.codenames.game` (the last one serves the
+  image proxy used for Discord avatars). These hosts were unreachable directly from the test
+  machine, so the proxy is not optional here. It defaults to `http://127.0.0.1:8317` and is
+  configurable on both sides through the same variable, `UPSTREAM_PROXY_URL`: `--proxy` for the
+  service installer, and Caddy's own environment for the site block (see the header of
+  `caddy/site.caddyfile`). Keep the two in step.
 
 ## Install
 
@@ -95,14 +106,28 @@ curl -s -u user:pass -H 'Accept: text/html' https://game.example.com/ | grep -c 
 # the socket route answers like the real game server
 curl -s -u user:pass -o /dev/null -w '%{http_code}\n' \
   'https://game.example.com/socket.io/?EIO=4&transport=polling'                          # 200
+
+# assets come back whole instead of being cut at ~80 KB
+curl -s -u user:pass -o /dev/null -w '%{http_code} %{size_download}\n' \
+  'https://game.example.com/themes/halloween/bg-raster.webp'                             # 200 377230
+curl -s -u user:pass -o /dev/null -w '%{http_code} %{size_download}\n' \
+  'https://game.example.com/_cdn/cno/main-0fa1483b59a9/home/boardgame-banners/home-banner-box_CN_expansions.webp'
+                                                                                          # 200 170382
+curl -s -u user:pass -o /dev/null -w '%{http_code} %{size_download}\n' \
+  'https://game.example.com/_avatar?url=https%3A%2F%2Fcdn.discordapp.com%2Fembed%2Favatars%2F0.png'
+                                                                                          # 200 1268
 ```
+
+The `main-…` and `_next` paths under `/cno/` change when the site deploys; copy a current image path
+from the page when the example above starts returning 404.
 
 `journalctl --user -u codenames-proxy -f` shows upstream failures and the no-`<head>` warning.
 
 ## Security notes
 
-- The service listens on loopback only, fetches one fixed host, serves `GET`/`HEAD` only, and never
-  takes a target from the caller, so it is not an open proxy.
+- The service listens on loopback only, fetches a fixed set of hosts, serves `GET`/`HEAD` only, and
+  takes no arbitrary target from the caller: `/_cdn` and `/themes` accept only image/font paths, and
+  `/_avatar` accepts only `cdn.discordapp.com` URLs. It is not an open proxy.
 - No secret lives in this repository; credentials belong in the Caddyfile as a bcrypt hash.
 
 ## What did not work
@@ -118,8 +143,9 @@ Recorded because the obvious approaches fail in confusing ways:
 
 ## Known gaps
 
-- `content-api.codenames.game` (home-page news and the Twitch strip) is fetched directly by the
-  browser and fails CORS; it does not affect play.
+- `content-api.codenames.game` (home-page news and the Twitch strip JSON) is fetched directly by
+  the browser and fails CORS; it does not affect play. The avatar image proxy on the same host is
+  reached through this service, so avatars do not depend on that direct request.
 - Discord login does not round-trip: the Auth.js callback cookie still carries `codenames.game`.
 - The shim matches one literal host name. If the site moves its game server, that line needs
   updating.
