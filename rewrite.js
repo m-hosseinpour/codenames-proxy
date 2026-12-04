@@ -38,6 +38,8 @@ const SOCKET_HOST = 'server-discord.gke.codenames.game';
 const CDN = 'cdn2.codenames.game';
 const AVATAR_HOST = 'cdn.discordapp.com';
 const AVATAR_PROXY = 'https://content-api.codenames.game/image-proxy?url=';
+const PLAUSIBLE_HOST = 'plausible.cge.as';
+const PLAUSIBLE_PREFIX = '/_plausible';
 // Large responses from the origin are routinely cut after ~80 KB on this network, so assets are
 // fetched in smaller ranges and stitched back together. The cache keeps a repeat round free.
 const ASSET_CHUNK = 32 * 1024;
@@ -136,13 +138,13 @@ function openTunnel(host, timeout = TIMEOUT_MS) {
 // Plain HTTP/1.1 over the TLS socket the tunnel already established. Node ignores a createConnection
 // given in the request options when `agent` is false, so it goes on an explicit agent: without that
 // it dials the origin on port 80 in clear text and the site answers 308 to https.
-function get(host, requestPath, headers, socket, timeout = TIMEOUT_MS, allowPartial = false) {
+function exchange(host, requestPath, headers, socket, { method = 'GET', body = null, timeout = TIMEOUT_MS, allowPartial = false } = {}) {
 	return new Promise((resolve, reject) => {
 		let finishPartial = null;
 		const agent = new http.Agent({ keepAlive: false, maxSockets: 1 });
 		agent.createConnection = () => socket;
 		const request = http.request({
-			method: 'GET',
+			method,
 			host,
 			path: requestPath,
 			headers: { ...headers, host },
@@ -179,8 +181,12 @@ function get(host, requestPath, headers, socket, timeout = TIMEOUT_MS, allowPart
 			request.destroy(new Error('upstream timeout'));
 		});
 		request.on('error', reject);
-		request.end();
+		request.end(body === null ? undefined : body);
 	});
+}
+
+function get(host, requestPath, headers, socket, timeout = TIMEOUT_MS, allowPartial = false) {
+	return exchange(host, requestPath, headers, socket, { timeout, allowPartial });
 }
 
 // A reset proxy CONNECT and a stalled origin response were both seen while testing; one retry keeps a
@@ -369,6 +375,52 @@ async function handleAsset(req, res) {
 	send(res, 200, headers, entry.body);
 }
 
+const PLAUSIBLE_PATHS = new Set(['/js/script.js', '/api/event']);
+
+// The analytics script is blocked from the same network as the game. It is only served for the two
+// fixed paths the script uses, so this stays a fixed-host proxy rather than an open one.
+function plausibleTarget(requestPath) {
+	if (!requestPath.startsWith(`${PLAUSIBLE_PREFIX}/`)) return null;
+	const parsed = new URL(requestPath, `https://${PUBLIC_HOST}`);
+	if (!PLAUSIBLE_PATHS.has(parsed.pathname.slice(PLAUSIBLE_PREFIX.length))) return null;
+	return { host: PLAUSIBLE_HOST, path: requestPath.slice(PLAUSIBLE_PREFIX.length) };
+}
+
+function readBody(req) {
+	return new Promise((resolve, reject) => {
+		const chunks = [];
+		let size = 0;
+		req.on('data', (chunk) => {
+			size += chunk.length;
+			if (size > 64 * 1024) {
+				req.destroy();
+				reject(new Error('request body too large'));
+				return;
+			}
+			chunks.push(chunk);
+		});
+		req.on('end', () => resolve(Buffer.concat(chunks)));
+		req.on('error', reject);
+	});
+}
+
+async function handlePlausible(req, res, target) {
+	const body = req.method === 'POST' ? await readBody(req) : null;
+	const headers = {
+		'accept-encoding': 'identity',
+		'content-type': req.headers['content-type'] || 'text/plain',
+		'user-agent': req.headers['user-agent'] || `codenames-proxy (${PUBLIC_BASE})`,
+	};
+	if (body) headers['content-length'] = String(body.length);
+	const socket = await openTunnel(target.host);
+	try {
+		const upstream = await exchange(target.host, target.path, headers, socket, { method: req.method, body });
+		send(res, upstream.status, upstream.headers, upstream.body);
+	} finally {
+		socket.destroy();
+	}
+}
+
 function rewriteDocument(text) {
 	// The preconnect hints point at the blocked host; harmless but pointless if left alone.
 	let out = text.replaceAll(SOCKET_HOST, PUBLIC_HOST);
@@ -377,6 +429,13 @@ function rewriteDocument(text) {
 		if (!ASSET_EXT.test(url)) return url;
 		return `/_cdn/${url.replace(/^https?:\/\/cdn2\.codenames\.game\//i, '')}`;
 	});
+	// Analytics is blocked too. Serve the script through this origin and point its event endpoint at
+	// the proxied path: Plausible otherwise derives it from the script's origin as /api/event.
+	out = out.replace(
+		/<script([^>]*?)src="https:\/\/plausible\.cge\.as\/js\/script\.js"/i,
+		`<script$1src="https://${PUBLIC_HOST}${PLAUSIBLE_PREFIX}/js/script.js" data-api="${PLAUSIBLE_PREFIX}/api/event"`,
+	);
+	out = out.replaceAll(`https://${PLAUSIBLE_HOST}`, `https://${PUBLIC_HOST}`);
 	if (!out.includes('<head')) {
 		console.warn('document had no <head>; the websocket shim was not injected');
 		return out;
@@ -436,16 +495,21 @@ async function handleDocument(req, res) {
 
 const server = http.createServer(async (req, res) => {
 	try {
-		if (req.method !== 'GET' && req.method !== 'HEAD') {
-			send(res, 405, { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, HEAD' }, Buffer.from('method not allowed\n'));
-			return;
-		}
 		if (!req.url.startsWith('/')) {
 			send(res, 400, { 'content-type': 'text/plain; charset=utf-8' }, Buffer.from('bad request target\n'));
 			return;
 		}
+		const plausible = plausibleTarget(req.url);
+		if (req.method !== 'GET' && req.method !== 'HEAD' && !(plausible && req.method === 'POST')) {
+			send(res, 405, { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, HEAD' }, Buffer.from('method not allowed\n'));
+			return;
+		}
 		if (fs.existsSync(DISABLE_FLAG)) {
 			send(res, 503, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }, Buffer.from(DISABLED_PAGE));
+			return;
+		}
+		if (plausible) {
+			await handlePlausible(req, res, plausible);
 			return;
 		}
 		if (req.url.startsWith('/_cdn/') || req.url.startsWith('/themes/') || req.url === '/_avatar' || req.url.startsWith('/_avatar?')) {

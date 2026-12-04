@@ -31,8 +31,13 @@ them together, and caches the result in memory:
 | `/_cdn/…` (rewritten `cdn2.codenames.game`) | `codenames-proxy` in ranges, then the CDN |
 | `/themes/…` (card art and theme backgrounds) | `codenames-proxy` in ranges, then the origin |
 | `/_avatar?url=…` (Discord CDN avatars) | `codenames-proxy`, through the site's image proxy |
+| `/_plausible/…` (rewritten `plausible.cge.as` analytics) | `codenames-proxy`, through the proxy |
 | `/<n>/socket.io/` websocket | Caddy, straight to the game server |
 | everything else (JS, CSS, RSC, POSTs) | Caddy, straight to the origin |
+
+The site's analytics script (`plausible.cge.as`) is blocked on the same network, so the document
+points both the script and its `/api/event` endpoint at this service. They are proxied through the
+same tunnel, which also removes the cross-origin request.
 
 JS and CSS chunks deliberately stay on the CDN: serving those from this origin stops the app from
 booting (see [What did not work](#what-did-not-work)).
@@ -116,6 +121,8 @@ curl -s -u user:pass -o /dev/null -w '%{http_code} %{size_download}\n' \
 curl -s -u user:pass -o /dev/null -w '%{http_code} %{size_download}\n' \
   'https://game.example.com/_avatar?url=https%3A%2F%2Fcdn.discordapp.com%2Fembed%2Favatars%2F0.png'
                                                                                           # 200 1268
+curl -s -u user:pass -o /dev/null -w '%{http_code}\n' \
+  'https://game.example.com/_plausible/js/script.js'                                       # 200
 ```
 
 The `main-…` and `_next` paths under `/cno/` change when the site deploys; copy a current image path
