@@ -17,20 +17,43 @@
 #	}
 
 YOUR_DOMAIN {
+	# Caddy advertises HTTP/3 with Alt-Svc; Chromium then stalls long-lived websockets after
+	# roughly 80 seconds (server pings stop, Socket.IO reconnects and game moves are lost).
+	# Keep the header off this site so the socket stays on HTTP/1.1.
+	header -Alt-Svc
+
 	# The websocket of the game lives on a different host than the page; send it to the real server.
 	@socket path_regexp ^/(?:[0-9]+/)?socket\.io/
 	handle @socket {
 		reverse_proxy https://server-discord.gke.codenames.game {
 			transport http {
 				network_proxy url {$UPSTREAM_PROXY_URL:http://127.0.0.1:8317}
+				# Offer only X25519: the default post-quantum hybrid key share adds ~1.2 KB to
+				# every ClientHello, which on this network counts toward the connection's ~4 KB
+				# client-to-server budget and makes large Socket.IO frames stall sooner.
+				tls_curves x25519
 			}
+			# Keep the upstream upgrade request minimal: every byte sent before the game's
+			# frames counts toward that same client-to-server budget.
+			header_up -User-Agent
+			header_up -Accept
+			header_up -Accept-Language
+			header_up -Accept-Encoding
+			header_up -Cookie
+			header_up -Authorization
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-Host
+			header_up -Sec-WebSocket-Extensions
+			header_up -Sec-WebSocket-Protocol
 		}
 	}
 
 	# Images and fonts are served by codenames-proxy too: it fetches them from the origin in small
 	# ranges, because one long download on this network is routinely cut after ~80 KB. /_cdn is the
 	# rewritten cdn2.codenames.game host, /themes is the game's own card art, /_avatar proxies the
-	# blocked Discord avatar CDN, and /_plausible proxies the blocked analytics script and its events.
+	# blocked Discord avatar CDN, and /_plausible proxies the blocked analytics script and its
+	# events as well as content-api.codenames.game JSON endpoints.
 	@assets path /_cdn/* /themes/* /_avatar /_plausible/*
 	handle @assets {
 		reverse_proxy 127.0.0.1:8090
@@ -49,6 +72,10 @@ YOUR_DOMAIN {
 		reverse_proxy https://codenames.game {
 			transport http {
 				network_proxy url {$UPSTREAM_PROXY_URL:http://127.0.0.1:8317}
+				# Reusing a keep-alive connection through RouteLatch intermittently hangs the next
+				# RSC/API request; fresh upstream connections are reliable.
+				keepalive off
+				tls_curves x25519
 			}
 			header_up Origin https://codenames.game
 		}

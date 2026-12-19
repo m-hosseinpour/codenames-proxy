@@ -16,9 +16,21 @@ This service fixes that: it serves the HTML document with a small inline script 
 wss://server-discord.gke.codenames.game/0/socket.io/...  ->  wss://your.domain/0/socket.io/...
 ```
 
-Caddy answers those `/<namespace>/socket.io/` paths with the real game server, through the same
-proxy. Because the constructor is patched, every caller is covered — including chunks that are lazily
-imported from the CDN after the page loads, which no response rewrite can reach.
+Caddy answers those `/<namespace>/socket.io/` paths, plus the home screen's `/socket.io/`, with the
+real game server through the same proxy. Because the constructor is patched, every caller is
+covered — including chunks that are lazily imported from the CDN after the page loads, which no
+response rewrite can reach.
+
+The wrapper does more than rewrite the URL. Long-lived TCP connections through the upstream path
+intermittently stop delivering frames (roughly after 30–45 seconds or a few kilobytes in the
+client-to-server direction), which silently loses moves and stops server heartbeats. The shim
+periodically rotates the physical WebSocket while keeping the page's Socket.IO connection alive:
+it queues outgoing frames during the swap, replays the Socket.IO namespace handshake plus `sync`
+and `updatePlayer`, retries state-changing game moves on the replacement connection until a matching
+patch arrives, and keeps the client heartbeat alive if real server pings stop. It also strips two
+unused fields (`packType`, `mix`) from the large `startMatch` frame so it fits in a fresh flow's
+byte budget, and Caddy minimizes upstream bytes (see `caddy/site.caddyfile`: X25519 TLS, no
+post-quantum hybrid key share, minimal upgrade headers, no keep-alive for RSC/API requests).
 
 A second problem shows up on the same network: one long download from the game or its CDN is
 routinely cut after roughly 80 KB, so large banners, the Halloween theme background and Discord
@@ -31,13 +43,18 @@ them together, and caches the result in memory:
 | `/_cdn/…` (rewritten `cdn2.codenames.game`) | `codenames-proxy` in ranges, then the CDN |
 | `/themes/…` (card art and theme backgrounds) | `codenames-proxy` in ranges, then the origin |
 | `/_avatar?url=…` (Discord CDN avatars) | `codenames-proxy`, through the site's image proxy |
-| `/_plausible/…` (rewritten `plausible.cge.as` analytics) | `codenames-proxy`, through the proxy |
-| `/<n>/socket.io/` websocket | Caddy, straight to the game server |
+| `/_plausible/…` (rewritten `plausible.cge.as`, plus `/_plausible/content-api/…` for JSON) | `codenames-proxy`, through the proxy |
+| `/<n>/socket.io/` and `/socket.io/` websocket | Caddy, straight to the game server |
 | everything else (JS, CSS, RSC, POSTs) | Caddy, straight to the origin |
 
 The site's analytics script (`plausible.cge.as`) is blocked on the same network, so the document
 points both the script and its `/api/event` endpoint at this service. They are proxied through the
 same tunnel, which also removes the cross-origin request.
+
+The shim also points the small `content-api.codenames.game` XHR endpoints (`homesheet`,
+`twitchstreams`) at `/_plausible/content-api/…`, so they load same-origin instead of failing CORS.
+`/newscenter` is about 800 KB and the upstream path cuts it off, so the service returns an empty
+JSON feed (`{"status":true,"news":[],"patches":[],"faq":[]}`) instead of a permanent loading error.
 
 JS and CSS chunks deliberately stay on the CDN: serving those from this origin stops the app from
 booting (see [What did not work](#what-did-not-work)).
@@ -48,12 +65,15 @@ booting (see [What did not work](#what-did-not-work)).
 - **Caddy 2.11+** — the site block uses `network_proxy`; the older `proxy` subdirective does not exist.
 - **Node 18+** for the service.
 - An HTTP proxy that can reach `codenames.game`, `cdn2.codenames.game`,
-  `server-discord.gke.codenames.game` and `content-api.codenames.game` (the last one serves the
-  image proxy used for Discord avatars). These hosts were unreachable directly from the test
-  machine, so the proxy is not optional here. It defaults to `http://127.0.0.1:8317` and is
-  configurable on both sides through the same variable, `UPSTREAM_PROXY_URL`: `--proxy` for the
-  service installer, and Caddy's own environment for the site block (see the header of
-  `caddy/site.caddyfile`). Keep the two in step.
+  `server-discord.gke.codenames.game`, `content-api.codenames.game` and `plausible.cge.as`.
+  These hosts were unreachable directly from the test machine, so the proxy is not optional here.
+  It defaults to `http://127.0.0.1:8317` and is configurable on both sides through the same
+  variable, `UPSTREAM_PROXY_URL`: `--proxy` for the service installer, and Caddy's own environment
+  for the site block (see the header of `caddy/site.caddyfile`). Keep the two in step.
+  With RouteLatch in targeted mode, allow the same destinations (`codenames.game` as a domain
+  suffix covers its subdomains) plus `plausible.cge.as`; a `cdn2.codenames.game` bypass lets local
+  browsers load the CDN chunks directly. The site block also sets `tls_curves x25519`,
+  `keepalive off` and strips unnecessary upstream headers; those options matter on this network.
 
 ## Install
 
@@ -123,6 +143,11 @@ curl -s -u user:pass -o /dev/null -w '%{http_code} %{size_download}\n' \
                                                                                           # 200 1268
 curl -s -u user:pass -o /dev/null -w '%{http_code}\n' \
   'https://game.example.com/_plausible/js/script.js'                                       # 200
+curl -s -u user:pass -o /dev/null -w '%{http_code}\n' \
+  'https://game.example.com/_plausible/content-api/homesheet'                               # 200
+curl -s -u user:pass 'https://game.example.com/_plausible/content-api/newscenter' | head -c 200  # empty feed JSON
+# the site block removes Alt-Svc so browsers do not take the untested HTTP/3 path to this host
+curl -s -u user:pass -D - -o /dev/null -H 'Accept: text/html' https://game.example.com/ | grep -ci alt-svc  # 0
 ```
 
 The `main-…` and `_next` paths under `/cno/` change when the site deploys; copy a current image path
@@ -147,12 +172,28 @@ Recorded because the obvious approaches fail in confusing ways:
 - **Serving the JS chunks from this origin.** One or two chunks are fine, but serving more — in
   particular the Turbopack runtime chunk, or pointing `TURBOPACK_CHUNK_BASE_PATH` here — silently
   stops the app from booting: no console error, no hydration, just a dead *Enter Game* button.
+- **Leaving Caddy's upstream keep-alive enabled for RSC/API requests.** Reused connections through
+  RouteLatch intermittently hang the next request; fresh upstream connections with
+  `keepalive off` are reliable.
+- **Leaving Caddy's `Alt-Svc` header intact.** Chromium could take the HTTP/3 path to this host,
+  where long-lived sockets were another source of stalls; removing `Alt-Svc` keeps clients on the
+  tested HTTP/1.1/2 path.
+- **Handling the websocket in this Node service instead of Caddy.** An earlier Node `upgrade`
+  tunnel was removed; the deployed socket route is Caddy's `@socket` `reverse_proxy`, with the
+  upstream options and shim rotation described above.
+- **Assuming a long-lived upstream socket is reliable.** Even with `keepalive off` and X25519,
+  RouteLatch flows can freeze; moving to short-lived/per-flow sockets without the shim rotation or
+  move replay still dropped moves.
 
 ## Known gaps
 
-- `content-api.codenames.game` (home-page news and the Twitch strip JSON) is fetched directly by
-  the browser and fails CORS; it does not affect play. The avatar image proxy on the same host is
-  reached through this service, so avatars do not depend on that direct request.
+- `content-api.codenames.game/newscenter` (about 800 KB, used by the in-lobby News dialog) cannot
+  complete through the upstream network, which cuts long responses after roughly 80–120 KB. The
+  service answers it with an empty feed; the smaller content-api endpoints are proxied and work,
+  and gameplay is unaffected.
+- RouteLatch's TCP path remains unreliable for long-lived flows. The shim rotates/replays and
+  retries, so play continues, but a player can see a pause of roughly one rotation interval (about
+  11 seconds) when a newly opened flow stalls immediately.
 - Discord login does not round-trip: the Auth.js callback cookie still carries `codenames.game`.
 - The shim matches one literal host name. If the site moves its game server, that line needs
   updating.
